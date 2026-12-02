@@ -10,8 +10,8 @@ enum Done {
     Document(Arc<Pdf>, String),
     Imported(u64, ImportResult),
     Numbered(Vec<numeropdf::batch::Generated>),
-    Saved(String, bool),
-    Preview(Arc<Pdf>),
+    Saved(String),
+    Preview(Result<Arc<Pdf>, String>),
     Batch(Vec<numeropdf::batch::Outcome>),
     Message(String),
 }
@@ -91,7 +91,12 @@ impl App {
             document: None,
             preview: None,
             undo: None,
-            config: Numbering::default(),
+            config: Numbering {
+                mode: Mode::Automatic,
+                show_total: false,
+                digits: 1,
+                ..Default::default()
+            },
             page: 0,
             zoom: 1.0,
             dpi: 150,
@@ -305,7 +310,14 @@ impl App {
         }
     }
     fn changed(&mut self) {
-        self.preview = None;
+        if self.preview.take().is_some() {
+            self.dirty = self.undo.is_some();
+            if let Some(index) = self.active_tab {
+                self.tabs[index].error = Some(
+                    "Configuração alterada. Gere os números novamente antes de exportar.".into(),
+                );
+            }
+        }
     }
     fn poll(&mut self, ctx: &egui::Context) {
         let result = self.rx.as_ref().and_then(|rx| match rx.try_recv() {
@@ -379,17 +391,18 @@ impl App {
                         "Numeração gerada em {ok} documentos. Confira as abas e exporte o lote."
                     );
                 }
-                Ok(Done::Saved(message, saved_changes)) => {
-                    if saved_changes {
-                        self.dirty = false;
-                    }
+                Ok(Done::Saved(message)) => {
+                    self.dirty = false;
                     self.status = message;
                 }
                 Ok(Done::Document(doc, name)) => {
                     self.dirty = true;
                     self.undo = self.document.take();
                     self.config.last_page = doc.pages.len() - 1;
-                    self.config.first_page = usize::from(doc.pages.len() > 1);
+                    self.config.first_page = 0;
+                    if let Some(index) = self.active_tab {
+                        self.tabs[index].error = None;
+                    }
                     self.document = Some(doc);
                     self.name = name;
                     self.page = 0;
@@ -399,7 +412,13 @@ impl App {
                     self.status =
                         "PDF aberto. Configure a numeração ou organize as páginas.".into();
                 }
-                Ok(Done::Preview(pdf)) => {
+                Ok(Done::Preview(Err(message))) => {
+                    if let Some(index) = self.active_tab {
+                        self.tabs[index].error = Some(message.clone());
+                    }
+                    self.status = message;
+                }
+                Ok(Done::Preview(Ok(pdf))) => {
                     if let Some(index) = self.active_tab {
                         self.tabs[index].error = None;
                     }
@@ -612,7 +631,7 @@ impl App {
         }
     }
     fn batch_controls(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(format!("Lote · {} PDFs",self.tabs.len())).default_open(true).show(ui,|ui|{
+        egui::CollapsingHeader::new(format!("Lote · {} PDFs",self.tabs.len())).default_open(false).show(ui,|ui|{
             if ui.button("Adicionar PDFs").clicked(){self.open();}
             let analyzed=self.tabs.iter().filter(|t|t.analyzed).count();
             ui.label(format!("Leitura automática: {analyzed}/{}",self.tabs.len()));
@@ -641,7 +660,11 @@ impl App {
         });
     }
     fn save(&mut self) {
-        if let Some(pdf) = self.visible()
+        if let Some(error) = self.active_tab.and_then(|i| self.tabs[i].error.as_ref()) {
+            self.status = error.clone();
+            return;
+        }
+        if let Some(pdf) = self.preview.clone().or_else(|| self.document.clone())
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("PDF", &["pdf"])
                 .set_file_name(
@@ -652,18 +675,9 @@ impl App {
                 )
                 .save_file()
         {
-            let saved_changes = self
-                .preview
-                .as_ref()
-                .is_none_or(|p| Arc::ptr_eq(&p.bytes, &pdf.bytes));
             self.launch("Salvando cópia…", move || {
                 pdf.save(&path)
-                    .map(|_| {
-                        Done::Saved(
-                            "Cópia salva. Arquivo original preservado.".into(),
-                            saved_changes,
-                        )
-                    })
+                    .map(|_| Done::Saved("Cópia salva. Arquivo original preservado.".into()))
                     .map_err(|e| e.to_string())
             });
         }
@@ -744,9 +758,79 @@ impl App {
             });
         }
     }
+    fn generate_current(&mut self) {
+        if let Some(doc) = self.document.clone() {
+            let config = self.config.clone();
+            self.changed();
+            self.launch("Gerando números…", move || {
+                Ok(Done::Preview(
+                    doc.numbered(&config)
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string()),
+                ))
+            });
+        }
+    }
+
+    fn numbering_panel(&mut self, ui: &mut egui::Ui, busy: bool) {
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.add_space(10.0);
+        ui.heading("Numerar páginas");
+        ui.add_space(8.0);
+        ui.add_enabled_ui(!busy && self.document.is_some(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let button = egui::Button::new(
+                    RichText::new("Gerar números")
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(89, 64, 162))
+                .min_size(egui::vec2(135.0, 38.0));
+                let generate = ui.add(button).clicked();
+                if ui
+                    .checkbox(&mut self.config.show_total, "Com total")
+                    .changed()
+                {
+                    self.changed();
+                }
+                if generate {
+                    self.generate_current();
+                }
+            });
+            if self.document.is_some() {
+                let first = self.config.first_page;
+                let last = self.config.last_page;
+                if let Some(count) = last.checked_sub(first).and_then(|n| n.checked_add(1))
+                    && let Ok(label) = self.config.label(0, count)
+                {
+                    ui.label(format!(
+                        "Folhas {} a {}  ·  Exemplo: {label}",
+                        first.saturating_add(1),
+                        last.saturating_add(1)
+                    ));
+                }
+            }
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("Opções avançadas").show(ui, |ui| self.settings(ui));
+            if self.preview.is_some() {
+                ui.separator();
+                ui.checkbox(&mut self.show_preview, "Visualizar cópia numerada");
+                if ui.button("Salvar PDF numerado…").clicked() {
+                    self.save();
+                }
+            }
+        });
+        if self.tabs.len() > 1 {
+            ui.separator();
+            self.batch_controls(ui);
+        }
+        if let Some(error) = self.active_tab.and_then(|i| self.tabs[i].error.as_ref()) {
+            ui.label(error);
+        }
+    }
+
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Numeração de pranchas");
-        ui.label("Configure, revise e salve uma cópia.");
+        ui.strong("Sequência");
         ui.separator();
         let old = self.config.clone();
         let len = self.document.as_ref().map_or(1, |p| p.pages.len());
@@ -760,6 +844,13 @@ impl App {
             ui.label("até");
             ui.add(egui::DragValue::new(&mut last).range(1..=len));
         });
+        if last < first {
+            if first != old.first_page + 1 {
+                last = first;
+            } else {
+                first = last;
+            }
+        }
         self.config.first_page = first - 1;
         self.config.last_page = last - 1;
         ui.horizontal(|ui| {
@@ -770,7 +861,7 @@ impl App {
             ui.label("Dígitos");
             ui.add(egui::DragValue::new(&mut self.config.digits).range(1..=9));
         });
-        ui.checkbox(&mut self.config.show_total, "Mostrar total");
+
         ui.checkbox(
             &mut self.config.total_is_last,
             "Total = último número da sequência",
@@ -783,16 +874,13 @@ impl App {
             ui.label("Separador");
             ui.text_edit_singleline(&mut self.config.separator);
         });
-        let n = last.saturating_sub(first) + 1;
-        if let Ok(label) = self.config.label(0, n) {
-            ui.label(
-                RichText::new(label)
-                    .size(26.0)
-                    .color(Color32::from_rgb(185, 153, 255)),
-            );
-        }
         ui.separator();
-        ui.strong("Localizar posição");
+        ui.strong("Posição do número");
+        ui.radio_value(
+            &mut self.config.mode,
+            Mode::Automatic,
+            "Automática (contagem ou rodapé)",
+        );
         ui.radio_value(
             &mut self.config.mode,
             Mode::Existing,
@@ -911,27 +999,6 @@ impl App {
             self.changed();
         }
         ui.separator();
-        if ui
-            .add_sized(
-                [ui.available_width(), 36.0],
-                egui::Button::new("Gerar prévia real"),
-            )
-            .clicked()
-            && let Some(doc) = self.document.clone()
-        {
-            let c = self.config.clone();
-            self.launch("Calculando numeração…", move || {
-                doc.numbered(&c)
-                    .map(|p| Done::Preview(Arc::new(p)))
-                    .map_err(|e| e.to_string())
-            });
-        }
-        ui.checkbox(&mut self.show_preview, "Mostrar resultado (antes/depois)");
-        ui.label(if self.preview.is_some() {
-            "Prévia calculada e pronta para salvar"
-        } else {
-            "Sem prévia de numeração calculada"
-        });
         ui.horizontal(|ui| {
             if ui.button("Salvar padrão").clicked()
                 && let Some(p) = rfd::FileDialog::new()
@@ -1000,26 +1067,28 @@ impl App {
                         self.open();
                     }
                     ui.add_enabled_ui(self.document.is_some(), |ui| {
-                        if ui.button("Mesclar").clicked() {
-                            self.merge();
-                        }
-                        if ui.button("Extrair intervalo").clicked() {
-                            self.extract(false);
-                        }
-                        if ui.button("Dividir").clicked() {
-                            self.split();
-                        }
-                        if ui.button("Salvar cópia").clicked() {
-                            self.save();
-                        }
-                        if ui.button("PNG da página").clicked() {
-                            self.png();
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut self.dpi)
-                                .range(72..=600)
-                                .suffix(" dpi"),
-                        );
+                        ui.menu_button("Ferramentas", |ui| {
+                            if ui.button("Mesclar").clicked() {
+                                self.merge();
+                            }
+                            if ui.button("Extrair intervalo").clicked() {
+                                self.extract(false);
+                            }
+                            if ui.button("Dividir").clicked() {
+                                self.split();
+                            }
+                            if ui.button("Salvar cópia").clicked() {
+                                self.save();
+                            }
+                            if ui.button("PNG da página").clicked() {
+                                self.png();
+                            }
+                            ui.add(
+                                egui::DragValue::new(&mut self.dpi)
+                                    .range(72..=600)
+                                    .suffix(" dpi"),
+                            );
+                        });
                     });
                     if ui
                         .add_enabled(
@@ -1029,9 +1098,14 @@ impl App {
                         .clicked()
                         && let Some(old) = self.undo.take()
                     {
+                        if let Some(index) = self.active_tab {
+                            self.tabs[index].error = None;
+                        }
                         self.document = Some(old);
                         self.page = 0;
-                        self.changed();
+                        self.preview = None;
+                        self.dirty = true;
+                        self.config.first_page = 0;
                         self.config.last_page =
                             self.document.as_ref().map_or(0, |p| p.pages.len() - 1);
                     }
@@ -1052,8 +1126,7 @@ impl App {
             .resizable(true)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.batch_controls(ui);
-                    ui.add_enabled_ui(!busy && self.document.is_some(), |ui| self.settings(ui));
+                    self.numbering_panel(ui, busy);
                 });
             });
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1194,8 +1267,8 @@ impl App {
             } else {
                 ui.vertical_centered(|ui| {
                     ui.add_space(100.0);
-                    ui.heading("Suas pranchas, na sequência certa.");
-                    ui.label("Abra um PDF para visualizar, organizar ou numerar.");
+                    ui.heading("Abra seu PDF");
+                    ui.label("Arraste seus arquivos para esta janela ou escolha um PDF.");
                     ui.add_space(20.0);
                     if ui.button("Escolher PDF").clicked() && !busy {
                         self.open();
@@ -1338,6 +1411,78 @@ mod tests {
         }
     }
     #[test]
+    fn quick_panel_generates_toggles_total_and_expands_settings() {
+        let mut app = App::initial();
+        let mut doc = pdfcraft_cos::Document::new_empty();
+        pdfcraft_organize::insert_blank_page(&mut doc, 0, 200., 300.).unwrap();
+        let pdf =
+            Pdf::from_bytes(pdfcraft_cos::write_full(&doc, &Default::default()).unwrap()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("teste.pdf");
+        pdf.save(&path).unwrap();
+        app.add_files(vec![path]);
+        app.activate_tab(0);
+        finish_jobs(&mut app);
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let frame = |app: &mut App, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960., 650.),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.draw(ctx))
+        };
+        let locate = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        let click = |app: &mut App, label| {
+            let pos = locate(&frame(app, vec![]), label).unwrap();
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        let initial = frame(&mut app, vec![]);
+        assert!(locate(&initial, "Número inicial").is_none());
+        click(&mut app, "Gerar números");
+        finish_jobs(&mut app);
+        assert_eq!(
+            app.preview.as_ref().unwrap().candidates(0).unwrap()[0].text,
+            "1"
+        );
+        click(&mut app, "Com total");
+        assert!(app.preview.is_none());
+        assert!(app.export_inputs()[0].result.is_err());
+        click(&mut app, "Gerar números");
+        finish_jobs(&mut app);
+        assert_eq!(
+            app.preview.as_ref().unwrap().candidates(0).unwrap()[0].text,
+            "1/1"
+        );
+        click(&mut app, "Opções avançadas");
+        assert!(locate(&frame(&mut app, vec![]), "Número inicial").is_some());
+    }
+
+    #[test]
     fn import_analyzes_every_tab_then_numbers_and_exports_all() {
         let source = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
@@ -1357,6 +1502,8 @@ mod tests {
         assert_eq!(app.tabs[2].state.as_ref().unwrap().config.first_page, 2);
         assert_eq!(app.active_tab, Some(0)); // second valid PDF was never selected.
         app.config.start = 15;
+        app.config.show_total = true;
+        app.config.digits = 2;
         app.generate_batch();
         finish_jobs(&mut app);
         assert_eq!(
