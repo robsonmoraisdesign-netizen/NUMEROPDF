@@ -24,13 +24,14 @@ Aplicação desktop em Rust para organizar PDFs e numerar pranchas. Interface na
 
 ## Uso
 
-1. Abra um PDF.
-2. Selecione o intervalo: por padrão, a primeira folha fica fora quando há mais de uma página.
-3. Escolha `Substituir contagem existente`, `Marcador colorido` ou `Área manual`.
-4. Configure a sequência e a aparência.
-5. Clique **Gerar prévia real**, confira as páginas e use **Salvar cópia**.
+1. Abra ou arraste um PDF. O painel mostra o intervalo sugerido e um exemplo da primeira folha.
+2. Clique em **Gerar números** para imprimir `1`, `2`, `3`… Marque **Com total** ao lado do botão para imprimir `1/12`, `2/12`… em um intervalo de 12 folhas.
+3. Confira a prévia e clique em **Salvar PDF numerado…**. A comparação com o original só muda a visualização.
+4. Abra **Opções avançadas** pela seta para ajustar intervalo, início, estilo, marcador ou área manual. **Ferramentas** reúne as operações de organização e exportação PNG. Com vários arquivos, abra **Lote** para gerar e exportar todos.
 
-A barra de status informa erros. Se houver zero ou vários candidatos numa página, a operação inteira é recusada; não há páginas silenciosamente puladas. Use outro intervalo ou uma área manual para nova contagem. Área manual não apaga contagens existentes.
+A interface inicia no modo automático. Quando encontra contagens editáveis, sugere o intervalo entre a primeira e a última folha identificadas. Sem contagens, seleciona o documento inteiro. Em cada folha do intervalo, substitui a contagem reconhecida ou procura espaço no rodapé, evitando texto editável. Verifique a prévia em pranchas com carimbos gráficos ou imagens. Se houver contagens em posições distintas, o programa indica a página para seleção manual. O modo avançado **Substituir contagem existente** exige uma contagem em todas as folhas escolhidas. Os padrões JSON existentes mantêm suas opções.
+
+O reconhecimento inclui `01/06`, `Folha 1 / 6` e `Página 1 de 6`. Ao reabrir uma cópia gerada por esta versão, o programa também reconhece os números sem total que gravou. O estudo de interface e os critérios de validação estão em [Design da numeração](docs/DESIGN-DA-NUMERACAO.md).
 
 O modo de marcador requer habilitar explicitamente **cobertura branca**. Nesta versão, o marcador continua no PDF sob a cobertura: não é remoção definitiva nem redaction. Usar apenas em fundo branco. A detecção é raster, experimental, e deve ser revisada antes da exportação. O símbolo editável está em `assets/marcador-roxo.svg` (10 mm, roxo #961EC8); mantenha tamanho suficiente para a contagem.
 

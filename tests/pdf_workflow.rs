@@ -452,3 +452,60 @@ fn export_reports_duplicate_names_and_failures_without_overwriting() {
     assert!(!dir.path().join("SAME.pdf").exists());
     assert!(!dir.path().join("bad.pdf").exists());
 }
+
+#[test]
+fn automatic_numbers_mixed_sizes_and_reopens_bare_numbers() {
+    let mut doc = Document::new_empty();
+    for (page, (w, h)) in [(595., 842.), (842., 595.), (200., 120.)]
+        .into_iter()
+        .enumerate()
+    {
+        pdfcraft_organize::insert_blank_page(&mut doc, page, w, h).unwrap();
+    }
+    add_fixture_text(&mut doc, 1, "Folha 2 de 3", [300., 60., 430., 90.]);
+    pdfcraft_organize::rotate_pages(&mut doc, &[2], 90).unwrap();
+    let pdf = Pdf::from_bytes(write_full(&doc, &SaveOptions::default()).unwrap()).unwrap();
+    let mut config = Numbering {
+        mode: Mode::Automatic,
+        first_page: 0,
+        last_page: 2,
+        digits: 1,
+        show_total: false,
+        ..Default::default()
+    };
+    let first = pdf.numbered(&config).unwrap();
+    assert_eq!(first.numbering_range().unwrap(), Some((0, 2)));
+    config.show_total = true;
+    let second = first.numbered(&config).unwrap();
+    for page in 0..3 {
+        let before = first.candidates(page).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].text, (page + 1).to_string());
+        let after = second.candidates(page).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].text, format!("{}/3", page + 1));
+        assert!(after[0].area.valid(&second.pages[page]));
+        assert_eq!(before[0].area, after[0].area);
+    }
+}
+
+#[test]
+fn automatic_avoids_editable_footer_text_and_reports_a_full_footer() {
+    let mut doc = Document::new_empty();
+    pdfcraft_organize::insert_blank_page(&mut doc, 0, 500., 500.).unwrap();
+    add_fixture_text(&mut doc, 0, "CLIENTE", [190., 12., 310., 34.]);
+    let config = Numbering {
+        first_page: 0,
+        last_page: 0,
+        mode: Mode::Automatic,
+        ..Default::default()
+    };
+    let read =
+        |d: &Document| Pdf::from_bytes(write_full(d, &SaveOptions::default()).unwrap()).unwrap();
+    let out = read(&doc).numbered(&config).unwrap();
+    assert!(out.candidates(0).unwrap()[0].area.x > 300.);
+    add_fixture_text(&mut doc, 0, "DATA", [12., 12., 102., 34.]);
+    add_fixture_text(&mut doc, 0, "OBRA", [398., 12., 488., 34.]);
+    let error = read(&doc).numbered(&config).err().unwrap().to_string();
+    assert!(error.contains("Página 1: rodapé ocupado"));
+}
