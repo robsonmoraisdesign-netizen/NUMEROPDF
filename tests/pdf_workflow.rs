@@ -452,3 +452,130 @@ fn export_reports_duplicate_names_and_failures_without_overwriting() {
     assert!(!dir.path().join("SAME.pdf").exists());
     assert!(!dir.path().join("bad.pdf").exists());
 }
+
+#[test]
+fn automatic_numbers_mixed_sizes_and_reopens_bare_numbers() {
+    let mut doc = Document::new_empty();
+    for (page, (w, h)) in [(595., 842.), (842., 595.), (200., 120.)]
+        .into_iter()
+        .enumerate()
+    {
+        pdfcraft_organize::insert_blank_page(&mut doc, page, w, h).unwrap();
+    }
+    add_fixture_text(&mut doc, 1, "Folha 2 de 3", [300., 60., 430., 90.]);
+    pdfcraft_organize::rotate_pages(&mut doc, &[2], 90).unwrap();
+    let pdf = Pdf::from_bytes(write_full(&doc, &SaveOptions::default()).unwrap()).unwrap();
+    let mut config = Numbering {
+        mode: Mode::Automatic,
+        first_page: 0,
+        last_page: 2,
+        digits: 1,
+        show_total: false,
+        ..Default::default()
+    };
+    let first = pdf.numbered(&config).unwrap();
+    assert_eq!(first.numbering_range().unwrap(), Some((0, 2)));
+    config.show_total = true;
+    let second = first.numbered(&config).unwrap();
+    for page in 0..3 {
+        let before = first.candidates(page).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].text, (page + 1).to_string());
+        let after = second.candidates(page).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].text, format!("{}/3", page + 1));
+        assert!(after[0].area.valid(&second.pages[page]));
+        assert_eq!(before[0].area, after[0].area);
+    }
+}
+
+#[test]
+fn automatic_avoids_editable_footer_text_and_reports_a_full_footer() {
+    let mut doc = Document::new_empty();
+    pdfcraft_organize::insert_blank_page(&mut doc, 0, 500., 500.).unwrap();
+    add_fixture_text(&mut doc, 0, "CLIENTE", [190., 12., 310., 34.]);
+    let config = Numbering {
+        first_page: 0,
+        last_page: 0,
+        mode: Mode::Automatic,
+        ..Default::default()
+    };
+    let read =
+        |d: &Document| Pdf::from_bytes(write_full(d, &SaveOptions::default()).unwrap()).unwrap();
+    let out = read(&doc).numbered(&config).unwrap();
+    assert!(out.candidates(0).unwrap()[0].area.x > 300.);
+    add_fixture_text(&mut doc, 0, "DATA", [12., 12., 102., 34.]);
+    add_fixture_text(&mut doc, 0, "OBRA", [398., 12., 488., 34.]);
+    let error = read(&doc).numbered(&config).err().unwrap().to_string();
+    assert!(error.contains("Página 1: rodapé ocupado"));
+}
+
+#[test]
+fn title_block_replaces_stale_bare_counts_and_preserves_dimensions_and_cover() {
+    let mut doc = Document::new_empty();
+    for page in 0..4 {
+        pdfcraft_organize::insert_blank_page(&mut doc, page, 842., 595.).unwrap();
+        add_fixture_text(&mut doc, page, "640", [770., 280., 830., 310.]);
+        if page > 0 {
+            add_fixture_text(&mut doc, page, "AMBIENTE:", [350., 35., 460., 58.]);
+            add_fixture_text(&mut doc, page, "VISTA:", [560., 35., 655., 58.]);
+        }
+        add_fixture_text(&mut doc, page, "03", [780., 35., 825., 58.]);
+    }
+    let source = Pdf::from_bytes(write_full(&doc, &SaveOptions::default()).unwrap()).unwrap();
+    let (first_page, last_page) = source.numbering_range().unwrap().unwrap();
+    assert_eq!((first_page, last_page), (1, 3));
+    let out = source
+        .numbered(&Numbering {
+            first_page,
+            last_page,
+            mode: Mode::Automatic,
+            show_total: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let edited = Document::open(out.bytes.clone()).unwrap();
+    for page in 1..4 {
+        let lines = pdfcraft_edit::text_lines(&edited, page).unwrap();
+        assert!(lines.iter().any(|b| b.text == "640"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|b| b.text.len() == 2 && b.text.bytes().all(|c| c.is_ascii_digit()))
+                .map(|b| b.text.clone())
+                .collect::<Vec<_>>(),
+            vec![format!("{page:02}")]
+        );
+    }
+    assert_eq!(source.render(0, 1.0).unwrap(), out.render(0, 1.0).unwrap());
+}
+
+#[test]
+fn selected_region_supports_other_templates_and_refuses_ambiguous_integers() {
+    let mut doc = Document::new_empty();
+    pdfcraft_organize::insert_blank_page(&mut doc, 0, 450., 300.).unwrap();
+    add_fixture_text(&mut doc, 0, "07", [15., 220., 55., 250.]);
+    add_fixture_text(&mut doc, 0, "08", [175., 220., 215., 250.]);
+    let source = Pdf::from_bytes(write_full(&doc, &Default::default()).unwrap()).unwrap();
+    assert!(source.numbering_range().unwrap().is_none());
+    let mut config = Numbering {
+        first_page: 0,
+        last_page: 0,
+        mode: Mode::Existing,
+        restrict_area: true,
+        area: Area {
+            x: 0.,
+            y: 30.,
+            width: 230.,
+            height: 80.,
+        },
+        ..Default::default()
+    };
+    assert!(source.numbered(&config).is_err());
+    config.area.width = 80.;
+    let edited = Document::open(source.numbered(&config).unwrap().bytes.clone()).unwrap();
+    let lines = pdfcraft_edit::text_lines(&edited, 0).unwrap();
+    assert!(lines.iter().any(|b| b.text == "01/01"));
+    assert!(lines.iter().any(|b| b.text == "08"));
+    assert!(!lines.iter().any(|b| b.text == "07"));
+}
