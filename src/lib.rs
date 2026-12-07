@@ -25,6 +25,21 @@ pub struct Area {
     pub height: f64,
 }
 impl Area {
+    fn from_user_rect(info: &PageInfo, rect: [f64; 4]) -> Self {
+        let [x0, y0, x1, y1] = rect;
+        let a = info.user_to_view(x0 as f32, y0 as f32);
+        let b = info.user_to_view(x1 as f32, y1 as f32);
+        Self {
+            x: f64::from(a[0].min(b[0])),
+            y: f64::from(a[1].min(b[1])),
+            width: f64::from((a[0] - b[0]).abs()),
+            height: f64::from((a[1] - b[1]).abs()),
+        }
+    }
+    fn contains_center(self, area: Self) -> bool {
+        (self.x..=self.x + self.width).contains(&(area.x + area.width / 2.0))
+            && (self.y..=self.y + self.height).contains(&(area.y + area.height / 2.0))
+    }
     pub fn overlaps(self, other: Self) -> bool {
         self.x < other.x + other.width
             && self.x + self.width > other.x
@@ -167,6 +182,48 @@ pub fn is_page_number(text: &str) -> bool {
         && b.bytes().all(|c| c.is_ascii_digit())
 }
 
+// Dimensions are also bare integers. A title-block row provides independent
+// evidence of the field's role, even when every sheet has the same stale number.
+struct TitleRow {
+    view: Area,
+}
+impl TitleRow {
+    fn find(info: &PageInfo, lines: &[pdfcraft_edit::TextLine]) -> Vec<Self> {
+        let anchors = |label: &str| {
+            lines
+                .iter()
+                .filter(|line| {
+                    line.text
+                        .trim()
+                        .get(..label.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
+                })
+                .map(|line| Area::from_user_rect(info, line.rect))
+                .collect::<Vec<_>>()
+        };
+        let rooms = anchors("AMBIENTE:");
+        anchors("VISTA:")
+            .into_iter()
+            .filter(|view| {
+                view.y > f64::from(info.height) * 0.70
+                    && rooms
+                        .iter()
+                        .any(|room| room.x < view.x && Self::aligned(*room, *view))
+            })
+            .map(|view| Self { view })
+            .collect()
+    }
+    fn aligned(a: Area, b: Area) -> bool {
+        let overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+        overlap > 0.5 * a.height.min(b.height)
+    }
+    fn includes(&self, area: Area, info: &PageInfo) -> bool {
+        area.x >= f64::from(info.width) * 0.88
+            && area.x >= self.view.x + self.view.width
+            && Self::aligned(self.view, area)
+    }
+}
+
 fn same_number_position(a: [f64; 4], b: [f64; 4]) -> bool {
     let intersection =
         (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
@@ -190,12 +247,11 @@ impl PrintedNumber {
         serde_json::from_slice(&value.bytes).ok()
     }
     fn matches(&self, info: &PageInfo, line: &pdfcraft_edit::TextLine) -> bool {
-        let [x0, y0, x1, y1] = line.rect;
-        let [x, y] = info.user_to_view(((x0 + x1) * 0.5) as f32, ((y0 + y1) * 0.5) as f32);
         self.label == line.text.trim()
             && self.area.valid(info)
-            && (self.area.x..=self.area.x + self.area.width).contains(&f64::from(x))
-            && (self.area.y..=self.area.y + self.area.height).contains(&f64::from(y))
+            && self
+                .area
+                .contains_center(Area::from_user_rect(info, line.rect))
     }
 }
 
@@ -263,15 +319,9 @@ impl Pdf {
             .enumerate()
         {
             let printed = PrintedNumber::read(&doc, entry.obj);
-            if pdfcraft_edit::text_lines(&doc, page)
-                .map_err(err)?
-                .iter()
-                .any(|line| {
-                    is_page_number(&line.text)
-                        || printed
-                            .as_ref()
-                            .is_some_and(|p| p.matches(&self.pages[page], line))
-                })
+            if !self
+                .matching_lines(&doc, page, printed.as_ref(), None)?
+                .is_empty()
             {
                 first.get_or_insert(page);
                 last = page;
@@ -283,61 +333,70 @@ impl Pdf {
         let doc = self.document()?;
         let pages = pdfcraft_organize::pages(&doc).map_err(err)?;
         let entry = pages.get(page).ok_or_else(|| err("Página inexistente"))?;
-        self.candidates_in(&doc, page, PrintedNumber::read(&doc, entry.obj).as_ref())
+        self.candidates_in(
+            &doc,
+            page,
+            PrintedNumber::read(&doc, entry.obj).as_ref(),
+            None,
+        )
+    }
+    fn matching_lines(
+        &self,
+        doc: &Document,
+        page: usize,
+        printed: Option<&PrintedNumber>,
+        selection: Option<Area>,
+    ) -> Result<Vec<(usize, pdfcraft_edit::TextLine)>> {
+        let info = self
+            .pages
+            .get(page)
+            .ok_or_else(|| err("Página inexistente"))?;
+        let blocks = pdfcraft_edit::text_lines(doc, page).map_err(err)?;
+        let rows = TitleRow::find(info, &blocks);
+        let mut result = Vec::new();
+        for (index, b) in blocks.into_iter().enumerate() {
+            let own = printed.is_some_and(|p| p.matches(info, &b));
+            let bounds = Area::from_user_rect(info, b.rect);
+            let text = b.text.trim();
+            let bare =
+                !text.is_empty() && text.len() <= 9 && text.bytes().all(|c| c.is_ascii_digit());
+            let selected = selection.is_some_and(|area| area.contains_center(bounds));
+            if selection.is_some() && !selected {
+                continue;
+            }
+            if !(own
+                || is_page_number(text)
+                || bare && (selected || rows.iter().any(|row| row.includes(bounds, info))))
+            {
+                continue;
+            }
+            result.push((index, b));
+        }
+        Ok(result)
     }
     fn candidates_in(
         &self,
         doc: &Document,
         page: usize,
         printed: Option<&PrintedNumber>,
+        selection: Option<Area>,
     ) -> Result<Vec<Candidate>> {
         let info = self
             .pages
             .get(page)
             .ok_or_else(|| err("Página inexistente"))?;
         let rules = std::cell::OnceCell::new();
-        let blocks = pdfcraft_edit::text_lines(doc, page).map_err(err)?;
         let mut result = Vec::new();
-        for (index, b) in blocks.iter().enumerate() {
-            let own = printed.filter(|p| p.matches(info, b));
-            if own.is_none() && !is_page_number(&b.text) {
-                continue;
-            }
+        for (index, b) in self.matching_lines(doc, page, printed, selection)? {
+            let own = printed.filter(|p| p.matches(info, &b));
             let [x0, y0, x1, y1] = layout::enclosing_box(
                 b.rect,
                 rules.get_or_init(|| pdfcraft_edit::page_rules(doc, page).unwrap_or_default()),
             );
-            let corners = [[x0, y0], [x0, y1], [x1, y0], [x1, y1]]
-                .map(|p| info.user_to_view(p[0] as f32, p[1] as f32));
-            let x = corners
-                .iter()
-                .map(|p| p[0] as f64)
-                .fold(f64::INFINITY, f64::min);
-            let y = corners
-                .iter()
-                .map(|p| p[1] as f64)
-                .fold(f64::INFINITY, f64::min);
-            let right = corners
-                .iter()
-                .map(|p| p[0] as f64)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let bottom = corners
-                .iter()
-                .map(|p| p[1] as f64)
-                .fold(f64::NEG_INFINITY, f64::max);
-            // Keep exact detected bounds: never erase neighbouring borders or dimensions.
             result.push(Candidate {
                 page,
-                area: own.map_or(
-                    Area {
-                        x,
-                        y,
-                        width: right - x,
-                        height: bottom - y,
-                    },
-                    |p| p.area,
-                ),
-                text: b.text.clone(),
+                area: own.map_or_else(|| Area::from_user_rect(info, [x0, y0, x1, y1]), |p| p.area),
+                text: b.text,
                 text_rect: b.rect,
                 line: Some(index),
                 source_size: Some(b.size),
@@ -422,11 +481,13 @@ impl Pdf {
         for (offset, page) in (config.first_page..=config.last_page).enumerate() {
             let info = &self.pages[page];
             let printed = PrintedNumber::read(&doc, pages[page].obj);
+            let selection =
+                (config.mode == Mode::Existing && config.restrict_area).then_some(config.area);
             let mut preferred_size = config.size;
             let area = match config.mode {
                 Mode::Manual => {
                     if self
-                        .candidates_in(&doc, page, printed.as_ref())?
+                        .candidates_in(&doc, page, printed.as_ref(), selection)?
                         .iter()
                         .any(|c| c.area.overlaps(config.area))
                     {
@@ -439,14 +500,11 @@ impl Pdf {
                 }
                 mode => {
                     let existing = matches!(mode, Mode::Existing | Mode::Automatic);
-                    let mut candidates = if existing {
-                        self.candidates_in(&doc, page, printed.as_ref())?
+                    let candidates = if existing {
+                        self.candidates_in(&doc, page, printed.as_ref(), selection)?
                     } else {
                         self.marker_candidates(page, &config.marker_pattern)?
                     };
-                    if mode == Mode::Existing && config.restrict_area {
-                        candidates.retain(|c| c.area.overlaps(config.area));
-                    }
                     if mode == Mode::Automatic && candidates.is_empty() {
                         self.footer_area(&doc, page)?
                     } else {
@@ -471,7 +529,8 @@ impl Pdf {
                             // Refresh indices after every removal; copied/overlaid counts can have
                             // distinct operators and must all disappear before adding new text.
                             for attempt in 0..=32 {
-                                let remaining = self.candidates_in(&doc, page, printed.as_ref())?;
+                                let remaining =
+                                    self.candidates_in(&doc, page, printed.as_ref(), selection)?;
                                 let old = remaining
                                     .iter()
                                     .find(|old| same_number_position(old.text_rect, c.text_rect));
